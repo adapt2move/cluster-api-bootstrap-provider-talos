@@ -1,3 +1,24 @@
+> [!NOTE]
+> **Adapt2Move fork.** `main` is sidero-community `main` plus changes that are proposed upstream
+> but not released yet. It is maintained for our own use; once upstream releases a change, the fork
+> drops it again.
+>
+> Differences to sidero-community:
+>
+> - In-place Talos upgrades through the lifecycle service (Talos 1.13+) cordon and drain the node
+>   before the reboot and uncordon it afterwards
+>   ([sidero-community#2](https://github.com/sidero-community/cluster-api-bootstrap-provider-talos/pull/2)).
+> - Releases are built from `main` and use plain upstream-style tags with the next free patch
+>   number (`v0.11.1` = upstream `v0.11.0` plus these changes). If upstream later releases the
+>   same number, that tag is a different build: never reuse a number, move on to the next free one.
+>   `.github/workflows/release.yaml` pushes `ghcr.io/adapt2move/cluster-api-talos-controller` for
+>   linux/amd64 and linux/arm64 and attaches `bootstrap-components.yaml` and `metadata.yaml` to the
+>   GitHub release.
+> - The workflows that need Sidero's runner groups or Slack secrets (CI, Slack notifications) and
+>   the scheduled issue jobs (lock, stale) are removed.
+>
+> To follow upstream, rebase `main` onto upstream `main`.
+
 # Cluster API Bootstrap Provider Talos (CABPT)
 
 <!-- textlint-disable -->
