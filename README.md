@@ -12,7 +12,7 @@
 >   OpenTelemetry modules even when upstream still pins older ones. The Dockerfile keeps upstream's
 >   tools image and lets its `go` command fetch the official toolchain (`GOTOOLCHAIN=auto`).
 > - Releases are built from `main` and use plain upstream-style tags with the next free patch
->   number (`v0.11.2` = upstream `v0.11.0` plus these changes). If upstream later releases the
+>   number (`v0.11.3` = upstream `v0.11.0` plus these changes). If upstream later releases the
 >   same number, that tag is a different build: never reuse a number, move on to the next free one.
 >   `.github/workflows/release.yaml` pushes `ghcr.io/adapt2move/cluster-api-talos-controller` for
 >   linux/amd64 and linux/arm64 and attaches `bootstrap-components.yaml` and `metadata.yaml` to the

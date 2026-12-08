@@ -14,9 +14,12 @@ FROM ghcr.io/siderolabs/fhs:${PKGS} AS pkg-fhs
 # code
 
 FROM --platform=${BUILDPLATFORM} ${TOOLS} AS build
-# Adapt2Move fork: the go command fetches the toolchain go.mod asks for, so the fork can
-# build with a current Go release while upstream's tools image still ships an older one.
-ENV GOTOOLCHAIN=auto
+# Adapt2Move fork: build with a current Go release while upstream's tools image still ships an
+# older one. The go command fetches the official toolchain; it has to be the default and not only
+# come from go.mod, because the code generators are installed before go.mod is copied and must
+# parse the standard library of the toolchain that builds the module. Keep it in step with the
+# toolchain line in go.mod.
+ENV GOTOOLCHAIN=go1.27.4+auto
 ENV CGO_ENABLED=0
 ENV GO111MODULE=on
 ENV GOPROXY=https://proxy.golang.org
