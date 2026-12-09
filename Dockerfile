@@ -19,7 +19,7 @@ FROM --platform=${BUILDPLATFORM} ${TOOLS} AS build
 # come from go.mod, because the code generators are installed before go.mod is copied and must
 # parse the standard library of the toolchain that builds the module. Keep it in step with the
 # toolchain line in go.mod.
-ENV GOTOOLCHAIN=go1.27.4+auto
+ENV GOTOOLCHAIN=go1.27.5+auto
 ENV CGO_ENABLED=0
 ENV GO111MODULE=on
 ENV GOPROXY=https://proxy.golang.org

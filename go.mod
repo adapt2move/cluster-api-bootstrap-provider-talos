@@ -2,7 +2,7 @@ module github.com/siderolabs/cluster-api-bootstrap-provider-talos
 
 go 1.26.5
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
@@ -154,7 +154,7 @@ require (
 	go.yaml.in/yaml/v4 v4.0.0-rc.6 // indirect
 	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/exp v0.0.0-20260709172345-9ea1abe57597 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
