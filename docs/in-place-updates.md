@@ -17,11 +17,12 @@ Talos, so these changes can instead be applied to the running machine.
 | `TalosConfig.spec.talosVersion` | yes | as above; changes the config contract used for generation |
 | `TalosConfig.spec.imageFactory` | yes | config regenerated with the new installer image (an `UnattendedInstallConfig` document from Talos 1.14, `machine.install.image` before); the node is upgraded only if the image tag names a Talos version it is not already running |
 | `TalosConfig.spec.restrictJoin` | yes | config regenerated with the join ID label and, for a worker, its own bootstrap token; the kubelet restarts. A Node that already exists keeps registering as it is, see [Restricting which machines can join](../README.md#restricting-which-machines-can-join) |
+| `TalosConfig.spec.resetOnDelete` | yes | read by the controller when the Machine is deleted; the node is not touched |
 | `Machine.spec.version` (Kubernetes) | yes | the version feeds the control plane component and kubelet images in the machine config |
 | Talos OS version (installer image) | yes | Talos 1.13+: lifecycle service (pull, install, reboot), driven in the background and reported on each hook call; older nodes: the machine service `Upgrade`. On Talos 1.13+ the Node is cordoned and drained after the install and before the reboot (Talos' reboot does not drain), and uncordoned once it runs the new version; older nodes drain themselves |
 | `TalosConfig.spec.generateType` | **no** | a worker↔control plane role flip cannot be applied to a running node |
 | InfrastructureMachine spec, by default | **no** | falls back to a rolling replacement |
-| TinkerbellMachine template / affinity / ISO URL | yes | see below |
+| TinkerbellMachine template / affinity / ISO URL / deprovision Tasks | yes | see below |
 
 Anything not claimed by the extension falls back to a rolling replacement, which is the
 current behaviour. The feature can only make Cluster API do *less* work, never more.
@@ -38,6 +39,7 @@ The extension therefore absorbs these without touching the node at all:
 - `spec.templateInline`, `spec.templateRef`
 - `spec.hardwareAffinity`
 - `spec.bootOptions.isoURL`
+- `spec.deprovision`, which CAPT reads only when the machine is deleted
 
 `spec.bootOptions.bootMode` is excluded, because it changes how the machine boots.
 `spec.hardwareName` and `spec.providerID` are immutable in CAPT.
@@ -128,6 +130,20 @@ serving certificate and **the manager exits at startup if it is missing**. Equal
    cannot start on therefore stops at the first machine.
 6. When the extension reports completion, Cluster API clears the annotations.
 
+What the Machine's `Updating` condition shows while this runs, from Cluster API v1.15 on:
+
+| Reason | What happened | When it is tried again |
+| ------ | ------------- | ---------------------- |
+| `InPlaceUpdating` | the update is under way: waiting for the secret, the node, a reboot, the kube-apiserver | 10 to 30 seconds |
+| `InPlaceUpdateFailed` | the configuration could not be applied: the node refused it, or could not be reached at that moment | 1 minute |
+| `InPlaceUpdateFailed` | the Talos upgrade failed, a drain that ran into a disruption budget included | 5 minutes, and the upgrade starts over |
+| `InternalError` | the extension could not serve the call: an object it could not read, a workload cluster it could not reach | with exponential backoff |
+
+The message names the step and points at the CABPT logs; the error itself is only logged, to
+keep what it may quote out of the Machine. A Cluster API before v1.15 does not know the
+`updateStatus` the extension answers with, and shows a failed update as one still in progress,
+with the same message.
+
 Control plane machines are updated **one at a time**, only while etcd is healthy across the
 whole control plane, because an in-place upgrade reboots the node, and only while the control
 plane components on the other machines are ready.
@@ -171,8 +187,11 @@ ready, each reconcile:
    reference and every future instance stay valid;
 3. lists the pool's Machines — the ones Cluster API labels
    `cluster.x-k8s.io/pool-name=<pool>` and `cluster.x-k8s.io/cluster-name=<cluster>` — and, for
-   each that is not already recorded as running the current configuration, applies exactly the
-   bytes in the Secret with `ApplyConfiguration` in `AUTO` mode;
+   each that is not already recorded as running the current configuration, applies the bytes in
+   the Secret with `ApplyConfiguration` in `AUTO` mode. The only change made to them is the
+   `PROVIDER_ID` placeholder, replaced with the member's `spec.providerID` as the infrastructure
+   provider did when the member booted; a member whose provider ID is not known yet waits for a
+   later pass;
 4. records the applied hash on the Machine as
    `bootstrap.cluster.x-k8s.io/applied-config-hash`, so a requeue skips the members that have
    already converged;
@@ -211,7 +230,11 @@ would be applied, compare `<pool>-bootstrap-data` against a rendering of the cur
 
 - **No Talos upgrades.** Installer image changes are written into the configuration but
   no upgrade is started, because rebooting pool members is not something this controller can
-  coordinate. Roll the pool to change the Talos version.
+  coordinate. Roll the pool to change the Talos version. The bootstrap data Secret carries the
+  resolved image as `bootstrap.cluster.x-k8s.io/installer-image`, so an infrastructure provider
+  can tell which members install an older one and re-image them; Cluster API Provider
+  Tinkerbell's `TinkerbellMachinePool` does. The annotation is absent when the image does not
+  come from `spec.imageFactory`.
 - **Installer image.** The installer image comes from `spec.imageFactory` on the TalosConfig and
   is rendered and hashed for a pool exactly as for a Machine.
 - **Pool Machines are required.** Cluster API creates them only when the infrastructure provider

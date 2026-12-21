@@ -21,8 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
-	"sigs.k8s.io/cluster-api/controllers/remote"
-	"sigs.k8s.io/cluster-api/feature"
+	"sigs.k8s.io/cluster-api/pkg/features"
 	"sigs.k8s.io/cluster-api/util/annotations"
 	"sigs.k8s.io/cluster-api/util/conditions"
 	"sigs.k8s.io/cluster-api/util/predicates"
@@ -32,7 +31,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 
-	bootstrapv1beta1 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta1"
+	bootstrapv1beta2 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta2"
+	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/internal/workload"
 )
 
 const (
@@ -143,11 +143,11 @@ func (r *JoinGateReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Mana
 		Watches(&capiv1.Machine{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []ctrl.Request {
 			return clusterOf(o.GetNamespace(), o.(*capiv1.Machine).Spec.ClusterName) //nolint:forcetypeassert // the watch is typed
 		})).
-		Watches(&bootstrapv1beta1.TalosConfig{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []ctrl.Request {
+		Watches(&bootstrapv1beta2.TalosConfig{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []ctrl.Request {
 			return clusterOf(o.GetNamespace(), o.GetLabels()[capiv1.ClusterNameLabel])
 		}))
 
-	if feature.Gates.Enabled(feature.MachinePool) {
+	if features.Gates.Enabled(features.MachinePool) {
 		b = b.Watches(&capiv1.MachinePool{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []ctrl.Request {
 			return clusterOf(o.GetNamespace(), o.(*capiv1.MachinePool).Spec.ClusterName) //nolint:forcetypeassert // the watch is typed
 		}))
@@ -242,7 +242,7 @@ func (r *JoinGateReconciler) workloadClient(ctx context.Context, cluster client.
 		return r.WorkloadClient(ctx, cluster)
 	}
 
-	return remote.NewClusterClient(ctx, "cluster-api-bootstrap-provider-talos", r.Client, cluster)
+	return workload.NewClient(ctx, r.Client, cluster)
 }
 
 func joinGateMarker(cluster *capiv1.Cluster, key client.ObjectKey) *corev1.Secret {
@@ -327,7 +327,7 @@ func (r *JoinGateReconciler) desiredGate(ctx context.Context, cluster *capiv1.Cl
 		gate.tokens[id] = joinGateToken{joinID: string(machine.UID), secret: secret, owner: owner}
 	}
 
-	if feature.Gates.Enabled(feature.MachinePool) {
+	if features.Gates.Enabled(features.MachinePool) {
 		pools := &capiv1.MachinePoolList{}
 		if err := r.List(ctx, pools, selectors...); err != nil {
 			return nil, err
@@ -376,12 +376,12 @@ func isAllowlistKey(key string) bool {
 
 // talosConfig returns the TalosConfig a bootstrap reference names, or nil when it names
 // something else or the TalosConfig is gone.
-func (r *JoinGateReconciler) talosConfig(ctx context.Context, namespace string, ref capiv1.ContractVersionedObjectReference) (*bootstrapv1beta1.TalosConfig, error) {
-	if !ref.IsDefined() || ref.GroupKind() != bootstrapv1beta1.GroupVersion.WithKind("TalosConfig").GroupKind() {
+func (r *JoinGateReconciler) talosConfig(ctx context.Context, namespace string, ref capiv1.ContractVersionedObjectReference) (*bootstrapv1beta2.TalosConfig, error) {
+	if !ref.IsDefined() || ref.GroupKind() != bootstrapv1beta2.GroupVersion.WithKind("TalosConfig").GroupKind() {
 		return nil, nil
 	}
 
-	config := &bootstrapv1beta1.TalosConfig{}
+	config := &bootstrapv1beta2.TalosConfig{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: ref.Name}, config); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil

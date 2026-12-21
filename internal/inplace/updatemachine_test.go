@@ -24,7 +24,7 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
 
-	bootstrapv1beta1 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta1"
+	bootstrapv1beta2 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta2"
 )
 
 // machineConfigWithImage renders a minimal but valid Talos machine configuration pinned to
@@ -64,8 +64,10 @@ type fakeNode struct {
 	upgrades       []string
 	legacyUpgrades []string
 
-	versionErr error
-	upgradeErr error
+	versionErr       error
+	applyErr         error
+	upgradeErr       error
+	legacyUpgradeErr error
 
 	// blockUpgrades makes Upgrade wait for its context to end, as a real install stream
 	// would, and record why it ended.
@@ -100,6 +102,10 @@ func (f *fakeNode) upgradesSeen() []string {
 }
 
 func (f *fakeNode) ApplyConfig(_ context.Context, data []byte) error {
+	if f.applyErr != nil {
+		return f.applyErr
+	}
+
 	f.applied = append(f.applied, data)
 
 	return nil
@@ -160,7 +166,7 @@ func (f *fakeNode) setAPIServer(state APIServerState) {
 func (f *fakeNode) LegacyUpgrade(_ context.Context, image string) error {
 	f.legacyUpgrades = append(f.legacyUpgrades, image)
 
-	return nil
+	return f.legacyUpgradeErr
 }
 
 func (f *fakeNode) Close() error { return nil }
@@ -229,13 +235,13 @@ func newUpdateFixture(t *testing.T, runningVersion, configImage, secretHash, res
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, clusterv1.AddToScheme(scheme))
-	require.NoError(t, bootstrapv1beta1.AddToScheme(scheme))
+	require.NoError(t, bootstrapv1beta2.AddToScheme(scheme))
 
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:   namespace,
 			Name:        "machine-1-bootstrap-data",
-			Annotations: map[string]string{bootstrapv1beta1.InPlaceConfigHashAnnotation: secretHash},
+			Annotations: map[string]string{bootstrapv1beta2.InPlaceConfigHashAnnotation: secretHash},
 		},
 		Data: map[string][]byte{"value": []byte(machineConfigWithImage(configImage))},
 	}
@@ -253,12 +259,12 @@ func newUpdateFixture(t *testing.T, runningVersion, configImage, secretHash, res
 		},
 	}
 
-	liveConfig := &bootstrapv1beta1.TalosConfig{
+	liveConfig := &bootstrapv1beta2.TalosConfig{
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "machine-1"},
-		Spec:       bootstrapv1beta1.TalosConfigSpec{GenerateType: "worker", TalosVersion: "v1.13"},
+		Spec:       bootstrapv1beta2.TalosConfigSpec{GenerateType: "worker", TalosVersion: "v1.13"},
 	}
 	if resolvedImage != "" {
-		liveConfig.Status.ImageFactory = &bootstrapv1beta1.ImageFactoryStatus{InstallerImage: resolvedImage}
+		liveConfig.Status.ImageFactory = &bootstrapv1beta2.ImageFactoryStatus{InstallerImage: resolvedImage}
 	}
 
 	handler := NewHandler(
@@ -276,7 +282,7 @@ func newUpdateFixture(t *testing.T, runningVersion, configImage, secretHash, res
 			Version:     "v1.34.0",
 			Bootstrap: clusterv1.Bootstrap{
 				DataSecretName: new("machine-1-bootstrap-data"),
-				ConfigRef:      clusterv1.ContractVersionedObjectReference{APIGroup: bootstrapv1beta1.GroupVersion.Group, Kind: "TalosConfig", Name: "machine-1"},
+				ConfigRef:      clusterv1.ContractVersionedObjectReference{APIGroup: bootstrapv1beta2.GroupVersion.Group, Kind: "TalosConfig", Name: "machine-1"},
 			},
 		},
 		// Deliberately no status: cleanupMachine drops it before the request is sent.
@@ -317,8 +323,8 @@ func (f *updateFixture) update(t *testing.T) *runtimehooksv1.UpdateMachineRespon
 func freshHash(t *testing.T) string {
 	t.Helper()
 
-	hash, err := bootstrapv1beta1.InPlaceConfigHash(
-		bootstrapv1beta1.TalosConfigSpec{GenerateType: "worker", TalosVersion: "v1.13"},
+	hash, err := bootstrapv1beta2.InPlaceConfigHash(
+		bootstrapv1beta2.TalosConfigSpec{GenerateType: "worker", TalosVersion: "v1.13"},
 		"1.34.0",
 		"",
 	)
@@ -463,7 +469,7 @@ func TestWithProviderIDLeavesDataWithoutThePlaceholderAlone(t *testing.T) {
 
 	data := []byte(machineConfigWithImage("ghcr.io/siderolabs/installer:v1.13.0"))
 
-	got, err := withProviderID(data, &clusterv1.Machine{})
+	got, err := WithProviderID(data, &clusterv1.Machine{})
 	require.NoError(t, err)
 	assert.Equal(t, data, got)
 }
@@ -645,8 +651,7 @@ func TestUpdateMachine_FailsTheUpgradeAndUncordonsWhenTheDrainFails(t *testing.T
 
 	resp := &runtimehooksv1.UpdateMachineResponse{}
 	f.handler.DoUpdateMachine(context.Background(), f.request, resp)
-	assert.Equal(t, runtimehooksv1.ResponseStatusFailure, resp.Status)
-	assert.Contains(t, resp.Message, "failed to upgrade Talos")
+	assertUpdateFailed(t, resp, "failed to upgrade Talos", 300)
 
 	_, uncordoned := f.drainer.seen()
 	assert.Equal(t, []string{"node-1"}, uncordoned, "a failed drain does not leave the node cordoned")
@@ -670,14 +675,54 @@ func TestUpdateMachine_ReportsAFailedLifecycleUpgradeOnceThenRetries(t *testing.
 
 	resp = &runtimehooksv1.UpdateMachineResponse{}
 	f.handler.DoUpdateMachine(context.Background(), f.request, resp)
-	assert.Equal(t, runtimehooksv1.ResponseStatusFailure, resp.Status)
-	assert.Contains(t, resp.Message, "failed to upgrade Talos")
+	assertUpdateFailed(t, resp, "failed to upgrade Talos", 300)
 
 	// The failure was surfaced once; the next call starts the sequence over.
 	resp = &runtimehooksv1.UpdateMachineResponse{}
 	f.handler.DoUpdateMachine(context.Background(), f.request, resp)
 	assert.Equal(t, runtimehooksv1.ResponseStatusSuccess, resp.Status, resp.Message)
 	require.Eventually(t, func() bool { return len(f.node.upgradesSeen()) == 2 }, time.Second, 10*time.Millisecond)
+}
+
+// assertUpdateFailed holds for an update the node did not take. Since Cluster API v1.15 that
+// is a call that went well and an update that did not: status Failure is kept for a call the
+// handler could not serve, which Cluster API treats as an unexpected error.
+func assertUpdateFailed(t *testing.T, resp *runtimehooksv1.UpdateMachineResponse, message string, retryAfterSeconds int32) {
+	t.Helper()
+
+	assert.Equal(t, runtimehooksv1.ResponseStatusSuccess, resp.Status)
+	assert.Equal(t, runtimehooksv1.MachineUpdateStatusFailed, resp.UpdateStatus)
+	assert.Equal(t, retryAfterSeconds, resp.RetryAfterSeconds)
+	assert.Contains(t, resp.Message, message)
+}
+
+// A configuration the node refuses is a failed update, tried again soon: applying costs
+// nothing, and the next rendering of the spec may be the one the node takes.
+func TestUpdateMachine_ReportsARefusedConfigurationAsAFailedUpdate(t *testing.T) {
+	t.Parallel()
+
+	f := newUpdateFixture(t, "v1.13.0", "ghcr.io/siderolabs/installer:v1.13.0", freshHash(t), "")
+	f.node.applyErr = errors.New("rpc error: code = InvalidArgument desc = configuration validation failed")
+
+	resp := &runtimehooksv1.UpdateMachineResponse{}
+	f.handler.DoUpdateMachine(context.Background(), f.request, resp)
+
+	assertUpdateFailed(t, resp, "failed to apply machine configuration", 60)
+	assert.NotContains(t, resp.Message, "InvalidArgument", "the error itself stays in the logs")
+}
+
+// A node before Talos 1.13 is asked to upgrade itself; a request it refuses is a failed
+// update as well, and like every upgrade it is not tried again in a hurry.
+func TestUpdateMachine_ReportsARefusedLegacyUpgradeAsAFailedUpdate(t *testing.T) {
+	t.Parallel()
+
+	f := newUpdateFixture(t, "v1.12.0", "ghcr.io/siderolabs/installer:v1.12.1", freshHash(t), "")
+	f.node.legacyUpgradeErr = errors.New("rpc error: code = FailedPrecondition desc = upgrade is locked")
+
+	resp := &runtimehooksv1.UpdateMachineResponse{}
+	f.handler.DoUpdateMachine(context.Background(), f.request, resp)
+
+	assertUpdateFailed(t, resp, "failed to upgrade Talos", 300)
 }
 
 func TestImageTag(t *testing.T) {
@@ -742,8 +787,8 @@ func TestUpdateMachine_HashesTheRecordedInstallerImage(t *testing.T) {
 
 	const image = "factory.example.test/metal-installer/abc:v1.13.0"
 
-	hash, err := bootstrapv1beta1.InPlaceConfigHash(
-		bootstrapv1beta1.TalosConfigSpec{GenerateType: "worker", TalosVersion: "v1.13"}, "1.34.0", image)
+	hash, err := bootstrapv1beta2.InPlaceConfigHash(
+		bootstrapv1beta2.TalosConfigSpec{GenerateType: "worker", TalosVersion: "v1.13"}, "1.34.0", image)
 	require.NoError(t, err)
 
 	f := newUpdateFixture(t, "v1.13.0", image, hash, image)
@@ -817,4 +862,20 @@ func TestInstallImageReadsTheLegacyField(t *testing.T) {
 	image, err := installImage([]byte(machineConfigWithImage("ghcr.io/siderolabs/installer:v1.13.0")))
 	require.NoError(t, err)
 	assert.Equal(t, "ghcr.io/siderolabs/installer:v1.13.0", image)
+}
+
+// Reset is not part of an in-place update.
+func (f *fakeNode) Reset(context.Context) error { return nil }
+
+// The substitution is the one the infrastructure provider makes when it first copies the
+// bootstrap data: every occurrence, and nothing at all while the provider ID is unknown.
+func TestReplaceProviderID(t *testing.T) {
+	t.Parallel()
+
+	data := []byte("provider-id: PROVIDER_ID\nproviderID: PROVIDER_ID\n")
+
+	assert.Equal(t, "provider-id: tinkerbell://ns/hw\nproviderID: tinkerbell://ns/hw\n",
+		string(ReplaceProviderID(data, "tinkerbell://ns/hw")))
+	assert.Equal(t, string(data), string(ReplaceProviderID(data, "")), "no provider ID yet")
+	assert.Equal(t, "a: b\n", string(ReplaceProviderID([]byte("a: b\n"), "tinkerbell://ns/hw")), "no placeholder")
 }

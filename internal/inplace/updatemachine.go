@@ -24,7 +24,7 @@ import (
 	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
 	"sigs.k8s.io/cluster-api/util"
 
-	bootstrapv1beta1 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta1"
+	bootstrapv1beta2 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta2"
 )
 
 const (
@@ -36,6 +36,16 @@ const (
 	// Talos decided needed a reboot, or after an upgrade.
 	waitForRebootSeconds = 30
 
+	// retryFailedApplySeconds is how long Cluster API waits before it calls again after the
+	// node refused the configuration. Applying costs nothing, and the secret may have been
+	// rendered anew in the meantime.
+	retryFailedApplySeconds = 60
+
+	// retryFailedUpgradeSeconds is how long it waits after a Talos upgrade failed. The next
+	// call starts the upgrade over, which pulls and installs the image again, so it is not
+	// tried in a hurry.
+	retryFailedUpgradeSeconds = 300
+
 	// deletionPollInterval is how often a running Talos upgrade checks whether its Machine is
 	// being deleted.
 	deletionPollInterval = 15 * time.Second
@@ -45,7 +55,10 @@ const (
 //
 // Cluster API calls this repeatedly until it reports completion, so every step observes the
 // node's actual state and acts only on a difference. Returning Success with a non-zero
-// RetryAfterSeconds means "still working"; Success with zero means done.
+// RetryAfterSeconds means "still working"; Success with zero means done. Those two leave
+// updateStatus to its defaults, InProgress and Completed. An update the node did not take is
+// Success with updateStatus Failed, and status Failure is kept for a call that could not be
+// served at all.
 //
 // On a control plane machine, done also means that the node's kube-apiserver has absorbed the
 // configuration: Talos restarts it on its own when the configuration changes what it runs with,
@@ -164,7 +177,7 @@ func (h *Handler) DoUpdateMachine(ctx context.Context, req *runtimehooksv1.Updat
 	// recorded before any upgrade is triggered, and so config-only changes settle without a
 	// reboot wherever Talos allows it.
 	if err := node.ApplyConfig(ctx, desiredConfig); err != nil {
-		respondRetryFailure(&resp.CommonRetryResponse, "failed to apply machine configuration", err, log)
+		respondUpdateFailed(resp, "failed to apply machine configuration", err, retryFailedApplySeconds, log)
 
 		return
 	}
@@ -261,7 +274,7 @@ func (h *Handler) continueUpgrade(ctx context.Context, log logr.Logger, resp *ru
 		log.Info("upgrading Talos in place through the machine service", "image", target.image, "running", target.running)
 
 		if err := node.LegacyUpgrade(ctx, target.image); err != nil {
-			respondRetryFailure(&resp.CommonRetryResponse, "failed to upgrade Talos", err, log)
+			respondUpdateFailed(resp, "failed to upgrade Talos", err, retryFailedUpgradeSeconds, log)
 
 			return
 		}
@@ -295,7 +308,7 @@ func (h *Handler) continueUpgrade(ctx context.Context, log logr.Logger, resp *ru
 		respondRetry(resp, fmt.Sprintf("upgrading Talos to %s", target.image))
 	case current.err != nil:
 		h.upgrades.forget(target.machine)
-		respondRetryFailure(&resp.CommonRetryResponse, "failed to upgrade Talos", current.err, log)
+		respondUpdateFailed(resp, "failed to upgrade Talos", current.err, retryFailedUpgradeSeconds, log)
 	case current.done && time.Since(current.started) > upgradeTimeout:
 		// The install finished long ago and the node never came back on the new version.
 		log.Info("the node did not come back on the new version, restarting the upgrade", "image", target.image)
@@ -429,12 +442,12 @@ func (h *Handler) desiredConfig(ctx context.Context, machine *clusterv1.Machine,
 		return nil, false, fmt.Errorf("could not compute the desired configuration hash")
 	}
 
-	data, err = withProviderID(data, machine)
+	data, err = WithProviderID(data, machine)
 	if err != nil {
 		return nil, false, err
 	}
 
-	return data, secret.Annotations[bootstrapv1beta1.InPlaceConfigHashAnnotation] == expected, nil
+	return data, secret.Annotations[bootstrapv1beta2.InPlaceConfigHashAnnotation] == expected, nil
 }
 
 // providerIDPlaceholder is the literal a machine configuration may carry where the Machine's
@@ -444,13 +457,13 @@ func (h *Handler) desiredConfig(ctx context.Context, machine *clusterv1.Machine,
 // Cluster API Provider Tinkerbell writes the Hardware's user data with it replaced.
 const providerIDPlaceholder = "PROVIDER_ID"
 
-// withProviderID replaces providerIDPlaceholder in data with the Machine's provider ID.
+// WithProviderID replaces providerIDPlaceholder in data with the Machine's provider ID.
 //
-// The in-place path delivers the configuration to the node itself, so it has to do what the
-// infrastructure provider did at provisioning. Applying the literal would hand a running
+// Both in-place paths, for a Machine and for a MachinePool member, deliver the configuration to
+// the node itself, so they have to do what the infrastructure provider did at provisioning. Applying the literal would hand a running
 // node's kubelet the placeholder as its provider ID, and a Node registered from that would
 // match no Machine.
-func withProviderID(data []byte, machine *clusterv1.Machine) ([]byte, error) {
+func WithProviderID(data []byte, machine *clusterv1.Machine) ([]byte, error) {
 	if !bytes.Contains(data, []byte(providerIDPlaceholder)) {
 		return data, nil
 	}
@@ -459,7 +472,22 @@ func withProviderID(data []byte, machine *clusterv1.Machine) ([]byte, error) {
 		return nil, fmt.Errorf("bootstrap data carries the %s placeholder but Machine %s/%s has no spec.providerID", providerIDPlaceholder, machine.Namespace, machine.Name)
 	}
 
-	return bytes.ReplaceAll(data, []byte(providerIDPlaceholder), []byte(machine.Spec.ProviderID)), nil
+	return ReplaceProviderID(data, machine.Spec.ProviderID), nil
+}
+
+// ReplaceProviderID replaces providerIDPlaceholder in data with providerID.
+//
+// It is the substitution itself, without WithProviderID's refusal of a placeholder that has
+// no provider ID to take its place: the bootstrap data secret is corrected with it once the
+// Machine has a provider ID, and until then it keeps the placeholder for the infrastructure
+// provider to replace. An empty providerID, and data without the placeholder, return data as
+// it is.
+func ReplaceProviderID(data []byte, providerID string) []byte {
+	if providerID == "" || !bytes.Contains(data, []byte(providerIDPlaceholder)) {
+		return data
+	}
+
+	return bytes.ReplaceAll(data, []byte(providerIDPlaceholder), []byte(providerID))
 }
 
 // desiredConfigHash recomputes, from the desired objects in the hook request, the hash CABPT
@@ -474,13 +502,13 @@ func desiredConfigHash(machine *clusterv1.Machine, bootstrapConfig runtimeRawExt
 		return "", fmt.Errorf("desired bootstrap config was not provided")
 	}
 
-	var spec bootstrapv1beta1.TalosConfigSpec
+	var spec bootstrapv1beta2.TalosConfigSpec
 
 	if err := remarshalInto(obj["spec"], &spec); err != nil {
 		return "", fmt.Errorf("failed to decode desired TalosConfig spec: %w", err)
 	}
 
-	return bootstrapv1beta1.InPlaceConfigHash(spec, strings.TrimPrefix(machine.Spec.Version, "v"), installerImage)
+	return bootstrapv1beta2.InPlaceConfigHash(spec, strings.TrimPrefix(machine.Spec.Version, "v"), installerImage)
 }
 
 // installImage reads the installer image out of a rendered Talos machine configuration, with
@@ -599,7 +627,7 @@ func (h *Handler) installerImage(ctx context.Context, machine *clusterv1.Machine
 		return "", nil
 	}
 
-	config := &bootstrapv1beta1.TalosConfig{}
+	config := &bootstrapv1beta2.TalosConfig{}
 
 	key := types.NamespacedName{Namespace: machine.Namespace, Name: ref.Name}
 	if err := h.client.Get(ctx, key, config); err != nil {

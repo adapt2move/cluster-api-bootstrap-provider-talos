@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-package v1beta1
+package v1beta2
 
 import (
 	"context"
@@ -25,7 +25,7 @@ func (r *TalosConfig) SetupWebhookWithManager(mgr ctrl.Manager) error {
 		Complete()
 }
 
-//+kubebuilder:webhook:verbs=create;update,path=/validate-bootstrap-cluster-x-k8s-io-v1beta1-talosconfig,mutating=false,failurePolicy=fail,groups=bootstrap.cluster.x-k8s.io,resources=talosconfigs,versions=v1beta1,name=vtalosconfig.cluster.x-k8s.io,sideEffects=None,admissionReviewVersions=v1
+//+kubebuilder:webhook:verbs=create;update,path=/validate-bootstrap-cluster-x-k8s-io-v1beta2-talosconfig,mutating=false,failurePolicy=fail,groups=bootstrap.cluster.x-k8s.io,resources=talosconfigs,versions=v1beta2,name=vtalosconfig.cluster.x-k8s.io,sideEffects=None,admissionReviewVersions=v1
 
 var _ admission.Validator[*TalosConfig] = &TalosConfig{}
 
@@ -67,7 +67,15 @@ func (r *TalosConfig) ValidateUpdate(ctx context.Context, oldObj *TalosConfig, n
 	// through the in-place update flow; for anything else it is a silent no-op.
 	specManagedByController := topology.IsDryRunRequest(req, r) || IsInPlaceUpdate(r) || isTopologyOwned(r)
 
-	if !specManagedByController && !cmp.Equal(r.Spec, old.Spec) {
+	// A write that leaves the spec as it is has nothing to validate: the spec was admitted when it
+	// was written. Validating it again would hold the rules of this release against a config
+	// stored by an older one, and refuse every later write to it -- a label, an owner reference,
+	// the clean-up of its managed fields -- over a spec that cannot be changed anyway.
+	if cmp.Equal(r.Spec, old.Spec) {
+		return nil, nil
+	}
+
+	if !specManagedByController {
 		return nil, apierrors.NewBadRequest("TalosConfig.Spec is immutable")
 	}
 

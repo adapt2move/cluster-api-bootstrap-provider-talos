@@ -39,7 +39,7 @@ import (
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/controllers/external"
-	"sigs.k8s.io/cluster-api/feature"
+	"sigs.k8s.io/cluster-api/pkg/features"
 )
 
 // ConfigOwner provides a data interface for different config owner types.
@@ -91,9 +91,16 @@ func (co ConfigOwner) ClusterName() string {
 	return clusterName
 }
 
-// DataSecretName extracts spec.bootstrap.dataSecretName from the config owner.
+// DataSecretName extracts the bootstrap data secret name Cluster API recorded on the config
+// owner: spec.bootstrap.dataSecretName for a Machine, and the same field of the machine template,
+// spec.template.spec.bootstrap.dataSecretName, for a MachinePool.
 func (co ConfigOwner) DataSecretName() *string {
-	dataSecretName, exist, err := unstructured.NestedString(co.Object, "spec", "bootstrap", "dataSecretName")
+	fields := []string{"spec", "bootstrap", "dataSecretName"}
+	if co.IsMachinePool() {
+		fields = []string{"spec", "template", "spec", "bootstrap", "dataSecretName"}
+	}
+
+	dataSecretName, exist, err := unstructured.NestedString(co.Object, fields...)
 	if err != nil || !exist {
 		return nil
 	}
@@ -153,7 +160,7 @@ func getConfigOwner(ctx context.Context, c client.Client, obj metav1.Object, get
 		},
 	}
 
-	if feature.Gates.Enabled(feature.MachinePool) {
+	if features.Gates.Enabled(features.MachinePool) {
 		allowedGKs = append(allowedGKs, schema.GroupKind{
 			Group: clusterv1.GroupVersion.Group,
 			Kind:  "MachinePool",

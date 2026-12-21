@@ -19,14 +19,17 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util/collections"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	bootstrapv1beta1 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta1"
+	bootstrapv1beta2 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta2"
+	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/internal/configowner"
+	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/internal/inplace"
 )
 
-func (r *TalosConfigReconciler) fetchSecret(ctx context.Context, config *bootstrapv1beta1.TalosConfig, secretName string) (*corev1.Secret, error) {
+func (r *TalosConfigReconciler) fetchSecret(ctx context.Context, config *bootstrapv1beta2.TalosConfig, secretName string) (*corev1.Secret, error) {
 	retSecret := &corev1.Secret{}
 	err := r.Client.Get(ctx, client.ObjectKey{
 		Namespace: config.GetNamespace(),
@@ -185,11 +188,24 @@ func (r *TalosConfigReconciler) writeK8sCASecret(ctx context.Context, scope *Tal
 // freezing it would strand the pool on the configuration it was created with — Cluster API
 // offers no in-place update flow for pools, so nothing else would ever rewrite it.
 func (r *TalosConfigReconciler) rewritesBootstrapData(scope *TalosConfigScope) bool {
-	if bootstrapv1beta1.IsInPlaceUpdate(scope.Config) {
+	if bootstrapv1beta2.IsInPlaceUpdate(scope.Config) {
 		return true
 	}
 
 	return r.MachinePoolInPlaceUpdates && scope.ConfigOwner.IsMachinePool()
+}
+
+// ownerProviderID returns the provider ID of the Machine that owns a config, and nothing for a
+// MachinePool: a pool keeps one bootstrap data secret for members that each have a provider ID
+// of their own.
+func ownerProviderID(owner *configowner.ConfigOwner) string {
+	if owner.IsMachinePool() {
+		return ""
+	}
+
+	providerID, _, _ := unstructured.NestedString(owner.Object, "spec", "providerID") //nolint:errcheck
+
+	return providerID
 }
 
 // writeBootstrapData creates a new secret with the data passed in as input
@@ -202,12 +218,17 @@ func (r *TalosConfigReconciler) rewritesBootstrapData(scope *TalosConfigScope) b
 //
 // configHash is recorded on the secret so the in-place update extension, and the MachinePool
 // update loop, can distinguish a regenerated secret from one that still holds the pre-update
-// configuration.
-func (r *TalosConfigReconciler) writeBootstrapData(ctx context.Context, scope *TalosConfigScope, data []byte, configHash string) (string, error) {
+// configuration. installerImage, when not empty, is recorded as InstallerImageAnnotation.
+func (r *TalosConfigReconciler) writeBootstrapData(ctx context.Context, scope *TalosConfigScope, data []byte, configHash, installerImage string) (string, error) {
 	ownerName := scope.ConfigOwner.GetName()
 	dataSecretName := ownerName + "-bootstrap-data"
 
 	r.Log.Info("handling bootstrap data for ", "owner", ownerName)
+
+	// A Machine that already has its provider ID, which is any Machine being updated in place,
+	// gets the secret with it in place of the placeholder. At first provisioning there is none
+	// yet, and the placeholder is left for the infrastructure provider to replace.
+	data = inplace.ReplaceProviderID(data, ownerProviderID(scope.ConfigOwner))
 
 	existing, err := r.fetchSecret(ctx, scope.Config, dataSecretName)
 	if err == nil {
@@ -215,7 +236,7 @@ func (r *TalosConfigReconciler) writeBootstrapData(ctx context.Context, scope *T
 			return dataSecretName, nil
 		}
 
-		if existing.Annotations != nil && existing.Annotations[bootstrapv1beta1.InPlaceConfigHashAnnotation] == configHash {
+		if existing.Annotations != nil && existing.Annotations[bootstrapv1beta2.InPlaceConfigHashAnnotation] == configHash {
 			// Already regenerated for this desired spec; rewriting would only churn the
 			// resourceVersion on every reconcile while the update is in progress.
 			return dataSecretName, nil
@@ -228,7 +249,8 @@ func (r *TalosConfigReconciler) writeBootstrapData(ctx context.Context, scope *T
 			patched.Annotations = map[string]string{}
 		}
 
-		patched.Annotations[bootstrapv1beta1.InPlaceConfigHashAnnotation] = configHash
+		patched.Annotations[bootstrapv1beta2.InPlaceConfigHashAnnotation] = configHash
+		setInstallerImageAnnotation(patched.Annotations, installerImage)
 		patched.Data = map[string][]byte{
 			"value": data,
 		}
@@ -240,6 +262,11 @@ func (r *TalosConfigReconciler) writeBootstrapData(ctx context.Context, scope *T
 		return dataSecretName, err
 	}
 
+	annotations := map[string]string{
+		bootstrapv1beta2.InPlaceConfigHashAnnotation: configHash,
+	}
+	setInstallerImageAnnotation(annotations, installerImage)
+
 	certSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: scope.Config.Namespace,
@@ -247,11 +274,9 @@ func (r *TalosConfigReconciler) writeBootstrapData(ctx context.Context, scope *T
 			Labels: map[string]string{
 				capiv1.ClusterNameLabel: scope.Cluster.Name,
 			},
-			Annotations: map[string]string{
-				bootstrapv1beta1.InPlaceConfigHashAnnotation: configHash,
-			},
+			Annotations: annotations,
 			OwnerReferences: []metav1.OwnerReference{
-				*metav1.NewControllerRef(scope.Config, bootstrapv1beta1.GroupVersion.WithKind("TalosConfig")),
+				*metav1.NewControllerRef(scope.Config, bootstrapv1beta2.GroupVersion.WithKind("TalosConfig")),
 			},
 		},
 		Data: map[string][]byte{
@@ -339,4 +364,16 @@ func (r *TalosConfigReconciler) reconcileClientConfig(ctx context.Context, log l
 	}
 
 	return err
+}
+
+// setInstallerImageAnnotation records installerImage in annotations, or removes a stale record
+// when the configuration names no resolved image any more.
+func setInstallerImageAnnotation(annotations map[string]string, installerImage string) {
+	if installerImage == "" {
+		delete(annotations, bootstrapv1beta2.InstallerImageAnnotation)
+
+		return
+	}
+
+	annotations[bootstrapv1beta2.InstallerImageAnnotation] = installerImage
 }

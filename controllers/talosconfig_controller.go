@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	jsonpatch "github.com/evanphx/json-patch"
 	"github.com/go-logr/logr"
@@ -31,11 +32,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
-	"sigs.k8s.io/cluster-api/feature"
+	"sigs.k8s.io/cluster-api/pkg/features"
 	"sigs.k8s.io/cluster-api/util"
-	"sigs.k8s.io/cluster-api/util/annotations"
 	"sigs.k8s.io/cluster-api/util/conditions"
 	"sigs.k8s.io/cluster-api/util/patch"
+	"sigs.k8s.io/cluster-api/util/paused"
 	"sigs.k8s.io/cluster-api/util/predicates"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -43,8 +44,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
-	bootstrapv1beta1 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta1"
+	bootstrapv1beta2 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta2"
 	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/internal/configowner"
 	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/internal/imagefactory"
 	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/internal/inplace"
@@ -81,10 +83,30 @@ type TalosConfigReconciler struct {
 	// Talos version for the installer image. Required when any TalosConfig sets the block;
 	// nil is only acceptable for deployments that never do.
 	ImageFactory imagefactory.API
+
+	// MaintenanceModeDetection makes the reconciler ask the Talos API of a Machine that has an
+	// address and no Ready Node whether the node sits in maintenance mode, and report it on the
+	// TalosConfig as NodeConfigured=False. Nothing is written to the node. With it off the
+	// condition is removed and no node is asked.
+	MaintenanceModeDetection bool
+
+	// NodeCheck observes the node behind a Machine's addresses. When nil, the node is reached
+	// over the network and asked with the cluster's talosconfig first, see nodeChecker; tests
+	// substitute the answer.
+	NodeCheck NodeCheckFunc
+
+	// ResetTimeout is how long a deleting Machine is held for its reset (spec.resetOnDelete)
+	// before it is let go without one, and ResetSettle how long after the reset was accepted
+	// the node is given to wipe its disk and shut down. Zero means the defaults.
+	ResetTimeout time.Duration
+	ResetSettle  time.Duration
+
+	// now is the clock, replaced in tests.
+	now func() time.Time
 }
 
 type TalosConfigScope struct {
-	Config      *bootstrapv1beta1.TalosConfig
+	Config      *bootstrapv1beta2.TalosConfig
 	ConfigOwner *configowner.ConfigOwner
 	Cluster     *capiv1.Cluster
 }
@@ -93,23 +115,33 @@ type TalosConfigBundle struct {
 	BootstrapData string
 }
 
+// eventFilter is what an event of any watched object has to pass to reach the reconciler: the
+// watch filter label, and nothing else.
+//
+// Events of paused objects pass. Whether a config is paused is decided in Reconcile, which says
+// so in the Paused condition; the event that pauses a config by annotation is an event of a paused
+// object, and dropping it here would leave the condition saying that the config is not paused.
+func (r *TalosConfigReconciler) eventFilter(ctx context.Context) predicate.Funcs {
+	return predicates.ResourceHasFilterLabel(r.Scheme, ctrl.LoggerFrom(ctx), r.WatchFilterValue)
+}
+
 func (r *TalosConfigReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, options controller.Options) error {
 	r.Scheme = mgr.GetScheme()
 
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&bootstrapv1beta1.TalosConfig{}).
+		For(&bootstrapv1beta2.TalosConfig{}).
 		WithOptions(options).
-		WithEventFilter(predicates.ResourceNotPausedAndHasFilterLabel(r.Scheme, ctrl.LoggerFrom(ctx), r.WatchFilterValue)).
+		WithEventFilter(r.eventFilter(ctx)).
 		Watches(
 			&capiv1.Machine{},
 			handler.EnqueueRequestsFromMapFunc(r.MachineToBootstrapMapFunc),
 		)
 
-	if feature.Gates.Enabled(feature.MachinePool) {
+	if features.Gates.Enabled(features.MachinePool) {
 		b = b.Watches(
 			&capiv1.MachinePool{},
 			handler.EnqueueRequestsFromMapFunc(r.MachinePoolToBootstrapMapFunc),
-		).WithEventFilter(predicates.ResourceNotPausedAndHasFilterLabel(r.Scheme, ctrl.LoggerFrom(ctx), r.WatchFilterValue))
+		)
 	}
 
 	b = b.Watches(
@@ -147,7 +179,7 @@ func (r *TalosConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		WithName(fmt.Sprintf("talosconfig=%s", req.Name))
 
 	// Lookup the talosconfig config
-	config := &bootstrapv1beta1.TalosConfig{}
+	config := &bootstrapv1beta2.TalosConfig{}
 	if err := r.Client.Get(ctx, req.NamespacedName, config); err != nil {
 		if apierrors.IsNotFound(err) {
 			return ctrl.Result{}, nil
@@ -162,26 +194,49 @@ func (r *TalosConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
+	// leftAlone is set when the reconcile ends at the pause check: the config is paused, or the
+	// check has just written the Paused condition and the config comes back for the rest.
+	var leftAlone bool
+
 	// Always attempt to Patch the TalosConfig object and status after each reconciliation.
 	defer func() {
+		// Except where the pause check ended it. A paused config is not written to, and after
+		// the check wrote the condition the config in hand is older than the stored one: a
+		// patch computed from it would be a write for nothing, refused whenever someone else
+		// got in between.
+		if leftAlone {
+			return
+		}
+
 		// always update the readyCondition, summarizing the DataSecretAvailable condition.
 		// ClientConfigAvailable is excluded on purpose: the cluster-wide talosconfig is not needed to bootstrap
 		// a Machine, and Cluster API mirrors this condition into the Machine's BootstrapConfigReady condition.
-		if err := conditions.SetSummaryCondition(config, config, bootstrapv1beta1.TalosConfigReadyCondition,
+		//
+		// That mirroring is also why NodeConfigured is in: it is how a node in maintenance mode gets
+		// reported on its Machine. The condition only exists while that state is observed, so it only
+		// counts when it is there; without it Ready is what DataSecretAvailable alone makes it.
+		if err := conditions.SetSummaryCondition(config, config, bootstrapv1beta2.TalosConfigReadyCondition,
 			conditions.ForConditionTypes{
-				bootstrapv1beta1.DataSecretAvailableCondition,
+				bootstrapv1beta2.DataSecretAvailableCondition,
+				bootstrapv1beta2.NodeConfiguredCondition,
+			},
+			conditions.IgnoreTypesIfMissing{
+				bootstrapv1beta2.NodeConfiguredCondition,
 			},
 		); err != nil {
 			rerr = errors.Join(rerr, err)
 		}
 
+		nameMaintenanceModeInReady(config)
+
 		patchOpts := []patch.Option{
 			patch.WithOwnedConditions{
 				Conditions: []string{
-					bootstrapv1beta1.TalosConfigReadyCondition,
-					bootstrapv1beta1.DataSecretAvailableCondition,
-					bootstrapv1beta1.ClientConfigAvailableCondition,
-					bootstrapv1beta1.ImageFactoryResolvedCondition,
+					bootstrapv1beta2.TalosConfigReadyCondition,
+					bootstrapv1beta2.DataSecretAvailableCondition,
+					bootstrapv1beta2.ClientConfigAvailableCondition,
+					bootstrapv1beta2.ImageFactoryResolvedCondition,
+					bootstrapv1beta2.NodeConfiguredCondition,
 				},
 			},
 		}
@@ -237,15 +292,35 @@ func (r *TalosConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	if annotations.IsPaused(cluster, config) {
-		log.Info("Reconciliation is paused for this object")
-		return ctrl.Result{}, nil
+	// The condition is written right away, before anything else is done to the config: a patch
+	// of it means that the config in hand is no longer the one in the API server, and the update
+	// that the patch causes brings the config back here.
+	if isPaused, requeue, err := paused.EnsurePausedCondition(ctx, r.Client, cluster, config); err != nil || isPaused || requeue {
+		if isPaused {
+			log.Info("Reconciliation is paused for this object")
+		}
+
+		leftAlone = true
+
+		return ctrl.Result{}, err
 	}
 
 	tcScope := &TalosConfigScope{
 		Config:      config,
 		ConfigOwner: owner,
 		Cluster:     cluster,
+	}
+
+	// A worker that asked to be reset on deletion is stamped while it lives and reset when
+	// Cluster API holds it at the pre-terminate phase; a deleting Machine needs nothing else.
+	if result, done, err := r.reconcileResetOnDelete(ctx, log, tcScope); err != nil || done {
+		if done {
+			// The node check below is not reached any more, and what it last said about the node
+			// of a Machine that is going away is not to outlive it.
+			conditions.Delete(config, bootstrapv1beta2.NodeConfiguredCondition)
+		}
+
+		return result, err
 	}
 
 	// bail super early if it's already ready
@@ -255,7 +330,7 @@ func (r *TalosConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// rendered machine configuration has to be regenerated for the UpdateMachine hook to
 	// apply. The annotation is removed by the core Machine controller once the update
 	// completes, so this falls back to the fast path on its own.
-	if ptr.Deref(config.Status.Initialization.DataSecretCreated, false) && !bootstrapv1beta1.IsInPlaceUpdate(config) {
+	if ptr.Deref(config.Status.Initialization.DataSecretCreated, false) && !bootstrapv1beta2.IsInPlaceUpdate(config) {
 		// A MachinePool's rendered configuration is not frozen the way a Machine's is. The pool
 		// keeps one bootstrap data secret for every instance it will ever create, and Cluster API
 		// has no in-place update flow to regenerate it, so a ready pool config carries on past
@@ -275,8 +350,8 @@ func (r *TalosConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 
 		conditions.Set(config, metav1.Condition{
-			Type:   bootstrapv1beta1.DataSecretAvailableCondition,
-			Reason: bootstrapv1beta1.DataSecretAvailableReason,
+			Type:   bootstrapv1beta2.DataSecretAvailableCondition,
+			Reason: bootstrapv1beta2.DataSecretAvailableReason,
 			Status: metav1.ConditionTrue,
 		})
 
@@ -285,24 +360,28 @@ func (r *TalosConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 		if err == nil {
 			conditions.Set(config, metav1.Condition{
-				Type:   bootstrapv1beta1.ClientConfigAvailableCondition,
-				Reason: bootstrapv1beta1.ClientConfigAvailableReason,
+				Type:   bootstrapv1beta2.ClientConfigAvailableCondition,
+				Reason: bootstrapv1beta2.ClientConfigAvailableReason,
 				Status: metav1.ConditionTrue,
 			})
 		} else {
 			conditions.Set(config, metav1.Condition{
-				Type:    bootstrapv1beta1.ClientConfigAvailableCondition,
+				Type:    bootstrapv1beta2.ClientConfigAvailableCondition,
 				Status:  metav1.ConditionFalse,
-				Reason:  bootstrapv1beta1.ClientConfigAvailableInternalErrorReason,
+				Reason:  bootstrapv1beta2.ClientConfigAvailableInternalErrorReason,
 				Message: fmt.Sprintf("talosconfig generation failure: %s", err),
 			})
 		}
 
-		if err != nil || !poolUpdate {
+		if err != nil {
 			return ctrl.Result{}, err
 		}
 
-		return r.reconcileMachinePool(ctx, log, tcScope)
+		if poolUpdate {
+			return r.reconcileMachinePool(ctx, log, tcScope)
+		}
+
+		return r.reconcileReadyMachine(ctx, log, tcScope)
 	}
 
 	// Wait patiently for the infrastructure to be ready
@@ -310,9 +389,9 @@ func (r *TalosConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		log.Info("Infrastructure is not ready, waiting until ready.")
 
 		conditions.Set(config, metav1.Condition{
-			Type:    bootstrapv1beta1.DataSecretAvailableCondition,
+			Type:    bootstrapv1beta2.DataSecretAvailableCondition,
 			Status:  metav1.ConditionFalse,
-			Reason:  bootstrapv1beta1.DataSecretNotAvailableReason,
+			Reason:  bootstrapv1beta2.DataSecretNotAvailableReason,
 			Message: "Waiting for the cluster infrastructure to be ready",
 		})
 
@@ -326,8 +405,8 @@ func (r *TalosConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		config.Status.DataSecretName = *owner.DataSecretName()
 
 		conditions.Set(config, metav1.Condition{
-			Type:   bootstrapv1beta1.DataSecretAvailableCondition,
-			Reason: bootstrapv1beta1.DataSecretAvailableReason,
+			Type:   bootstrapv1beta2.DataSecretAvailableCondition,
+			Reason: bootstrapv1beta2.DataSecretAvailableReason,
 			Status: metav1.ConditionTrue,
 		})
 
@@ -340,11 +419,18 @@ func (r *TalosConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
+	// The image is resolved by now. The Machine must say which one it installs before the
+	// configuration reports ready, as the infrastructure provider reads it when it starts
+	// provisioning.
+	if _, _, err = r.reconcileResetOnDelete(ctx, log, tcScope); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	config.Status.Initialization.DataSecretCreated = new(true)
 
 	conditions.Set(config, metav1.Condition{
-		Type:   bootstrapv1beta1.DataSecretAvailableCondition,
-		Reason: bootstrapv1beta1.DataSecretAvailableReason,
+		Type:   bootstrapv1beta2.DataSecretAvailableCondition,
+		Reason: bootstrapv1beta2.DataSecretAvailableReason,
 		Status: metav1.ConditionTrue,
 	})
 
@@ -353,11 +439,11 @@ func (r *TalosConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 // markDataSecretGenerationFailed records a failure to render the machine configuration on both
 // the current and the deprecated v1beta1 condition.
-func markDataSecretGenerationFailed(config *bootstrapv1beta1.TalosConfig, err error) {
+func markDataSecretGenerationFailed(config *bootstrapv1beta2.TalosConfig, err error) {
 	conditions.Set(config, metav1.Condition{
-		Type:    bootstrapv1beta1.DataSecretAvailableCondition,
+		Type:    bootstrapv1beta2.DataSecretAvailableCondition,
 		Status:  metav1.ConditionFalse,
-		Reason:  bootstrapv1beta1.DataSecretNotAvailableInternalErrorReason,
+		Reason:  bootstrapv1beta2.DataSecretNotAvailableInternalErrorReason,
 		Message: fmt.Sprintf("Data secret generation failed: %s", err),
 	})
 }
@@ -499,7 +585,7 @@ func (r *TalosConfigReconciler) reconcileGenerate(ctx context.Context, tcScope *
 
 	var dataSecretName string
 
-	dataSecretName, err = r.writeBootstrapData(ctx, tcScope, []byte(retData.BootstrapData), configHash)
+	dataSecretName, err = r.writeBootstrapData(ctx, tcScope, []byte(retData.BootstrapData), configHash, installerImage)
 	if err != nil {
 		return err
 	}
@@ -509,8 +595,8 @@ func (r *TalosConfigReconciler) reconcileGenerate(ctx context.Context, tcScope *
 	return nil
 }
 
-func (r *TalosConfigReconciler) reconcileDelete(config *bootstrapv1beta1.TalosConfig) (ctrl.Result, error) {
-	controllerutil.RemoveFinalizer(config, bootstrapv1beta1.ConfigFinalizer)
+func (r *TalosConfigReconciler) reconcileDelete(config *bootstrapv1beta2.TalosConfig) (ctrl.Result, error) {
+	controllerutil.RemoveFinalizer(config, bootstrapv1beta2.ConfigFinalizer)
 
 	return ctrl.Result{}, nil
 }
@@ -626,7 +712,7 @@ func renderedConfigHash(scope *TalosConfigScope, installerImage string) (string,
 		return "", err
 	}
 
-	return bootstrapv1beta1.InPlaceConfigHash(scope.Config.Spec, k8sVersion, installerImage)
+	return bootstrapv1beta2.InPlaceConfigHash(scope.Config.Spec, k8sVersion, installerImage)
 }
 
 // genConfigs will generate a bootstrap config to return
@@ -737,7 +823,7 @@ func (r *TalosConfigReconciler) MachineToBootstrapMapFunc(_ context.Context, o c
 	}
 
 	result := []ctrl.Request{}
-	if m.Spec.Bootstrap.ConfigRef.IsDefined() && m.Spec.Bootstrap.ConfigRef.GroupKind() == bootstrapv1beta1.GroupVersion.WithKind("TalosConfig").GroupKind() {
+	if m.Spec.Bootstrap.ConfigRef.IsDefined() && m.Spec.Bootstrap.ConfigRef.GroupKind() == bootstrapv1beta2.GroupVersion.WithKind("TalosConfig").GroupKind() {
 		name := client.ObjectKey{Namespace: m.Namespace, Name: m.Spec.Bootstrap.ConfigRef.Name}
 		result = append(result, ctrl.Request{NamespacedName: name})
 	}
@@ -754,7 +840,7 @@ func (r *TalosConfigReconciler) MachinePoolToBootstrapMapFunc(_ context.Context,
 
 	result := []ctrl.Request{}
 	configRef := m.Spec.Template.Spec.Bootstrap.ConfigRef
-	if configRef.IsDefined() && configRef.GroupKind() == bootstrapv1beta1.GroupVersion.WithKind("TalosConfig").GroupKind() {
+	if configRef.IsDefined() && configRef.GroupKind() == bootstrapv1beta2.GroupVersion.WithKind("TalosConfig").GroupKind() {
 		name := client.ObjectKey{Namespace: m.Namespace, Name: configRef.Name}
 		result = append(result, ctrl.Request{NamespacedName: name})
 	}
@@ -785,13 +871,13 @@ func (r *TalosConfigReconciler) ClusterToTalosConfigs(ctx context.Context, o cli
 
 	for _, m := range machineList.Items {
 		if m.Spec.Bootstrap.ConfigRef.IsDefined() &&
-			m.Spec.Bootstrap.ConfigRef.GroupKind() == bootstrapv1beta1.GroupVersion.WithKind("TalosConfig").GroupKind() {
+			m.Spec.Bootstrap.ConfigRef.GroupKind() == bootstrapv1beta2.GroupVersion.WithKind("TalosConfig").GroupKind() {
 			name := client.ObjectKey{Namespace: m.Namespace, Name: m.Spec.Bootstrap.ConfigRef.Name}
 			result = append(result, ctrl.Request{NamespacedName: name})
 		}
 	}
 
-	if feature.Gates.Enabled(feature.MachinePool) {
+	if features.Gates.Enabled(features.MachinePool) {
 		machinePoolList := &capiv1.MachinePoolList{}
 		if err := r.Client.List(ctx, machinePoolList, selectors...); err != nil {
 			return nil
@@ -799,7 +885,7 @@ func (r *TalosConfigReconciler) ClusterToTalosConfigs(ctx context.Context, o cli
 
 		for _, mp := range machinePoolList.Items {
 			if mp.Spec.Template.Spec.Bootstrap.ConfigRef.IsDefined() &&
-				mp.Spec.Template.Spec.Bootstrap.ConfigRef.GroupKind() == bootstrapv1beta1.GroupVersion.WithKind("TalosConfig").GroupKind() {
+				mp.Spec.Template.Spec.Bootstrap.ConfigRef.GroupKind() == bootstrapv1beta2.GroupVersion.WithKind("TalosConfig").GroupKind() {
 				name := client.ObjectKey{Namespace: mp.Namespace, Name: mp.Spec.Template.Spec.Bootstrap.ConfigRef.Name}
 				result = append(result, ctrl.Request{NamespacedName: name})
 			}
@@ -817,9 +903,9 @@ func hostnameFor(scope *TalosConfigScope) (string, error) {
 	}
 
 	switch scope.Config.Spec.Hostname.Source {
-	case bootstrapv1beta1.HostnameSourceMachineName:
+	case bootstrapv1beta2.HostnameSourceMachineName:
 		return scope.ConfigOwner.GetName(), nil
-	case bootstrapv1beta1.HostnameSourceInfrastructureName:
+	case bootstrapv1beta2.HostnameSourceInfrastructureName:
 		machine := &capiv1.Machine{}
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(scope.ConfigOwner.Object, machine); err != nil {
 			return "", err

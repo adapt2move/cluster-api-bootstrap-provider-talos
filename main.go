@@ -21,7 +21,7 @@ import (
 	logsv1 "k8s.io/component-base/logs/api/v1"
 	"k8s.io/klog/v2"
 	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
-	"sigs.k8s.io/cluster-api/feature"
+	"sigs.k8s.io/cluster-api/pkg/features"
 	"sigs.k8s.io/cluster-api/util/flags"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -30,8 +30,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	bootstrapv1beta1 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta1"
+	bootstrapv1beta2 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta2"
 	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/controllers"
+	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/controllers/crdmigration"
 	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/internal/imagefactory"
 	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/internal/inplace"
 	// +kubebuilder:scaffold:imports
@@ -54,6 +55,10 @@ var (
 	runtimeExtensionCertDir string
 
 	enableMachinePoolInPlaceUpdates bool
+
+	enableMaintenanceModeDetection bool
+
+	skipCRDMigrationPhases string
 )
 
 const (
@@ -101,14 +106,28 @@ func InitFlags(fs *pflag.FlagSet) {
 			"in-place update flow for MachinePools, so this is implemented by CABPT rather than through the "+
 			"runtime extension hooks. Set to false to keep a pool's rendered configuration frozen once written.")
 
+	fs.BoolVar(&enableMaintenanceModeDetection, "enable-maintenance-mode-detection", true,
+		"Report a Machine whose node sits in Talos maintenance mode, without a machine configuration, as "+
+			"NodeConfigured=False on its TalosConfig and so as BootstrapConfigReady=False on the Machine. A Machine "+
+			"that has an address and no Ready Node is checked once a minute, or every five minutes while it "+
+			"cannot be reached: a connection to its Talos API port, then a call with the cluster's talosconfig, "+
+			"and only when that fails an unauthenticated call to see whether the node is in maintenance mode. "+
+			"Nothing is written to the node. Set to false to probe no node and remove the condition.")
+
 	fs.StringVar(&imageFactoryURL, "image-factory-url", imagefactory.DefaultURL,
 		"Base URL of the Talos Image Factory used to register the schematic declared in a TalosConfig's "+
 			"spec.imageFactory and to resolve its Talos version. The host of this URL becomes the registry in "+
 			"the rendered machine.install.image.")
 
+	fs.StringVar(&skipCRDMigrationPhases, "skip-crd-migration-phases", "",
+		"Comma-separated list of the CRD migration phases to skip. The manager rewrites the objects of its own "+
+			"CRDs that are still stored in an older API version (StorageVersionMigration) and removes managed "+
+			"fields entries of API versions that are no longer served (CleanupManagedFields); clusterctl stopped "+
+			"doing the former with Cluster API v1.13. Skip a phase only when something else takes care of it.")
+
 	flags.AddManagerOptions(fs, &managerOptions)
 
-	feature.MutableGates.AddFlag(fs)
+	features.MutableGates.AddFlag(fs)
 }
 
 func main() {
@@ -204,6 +223,7 @@ func setupReconcilers(ctx context.Context, mgr manager.Manager) {
 		Scheme:                    mgr.GetScheme(),
 		WatchFilterValue:          watchFilterValue,
 		MachinePoolInPlaceUpdates: enableMachinePoolInPlaceUpdates,
+		MaintenanceModeDetection:  enableMaintenanceModeDetection,
 		NodeClientFactory:         inplace.NewNodeClient(mgr.GetClient()),
 		ImageFactory:              imagefactory.NewCached(factoryClient, 10*time.Minute),
 	}).SetupWithManager(ctx, mgr, controller.Options{MaxConcurrentReconciles: 10}); err != nil {
@@ -217,6 +237,17 @@ func setupReconcilers(ctx context.Context, mgr manager.Manager) {
 		WatchFilterValue: watchFilterValue,
 	}).SetupWithManager(ctx, mgr, controller.Options{MaxConcurrentReconciles: 4}); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "JoinGate")
+		os.Exit(1)
+	}
+
+	skipPhases, err := crdmigration.ParsePhases(skipCRDMigrationPhases)
+	if err != nil {
+		setupLog.Error(err, "invalid --skip-crd-migration-phases")
+		os.Exit(1)
+	}
+
+	if err := crdmigration.SetupWithManager(ctx, mgr, skipPhases); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "CRDMigrator")
 		os.Exit(1)
 	}
 
@@ -254,11 +285,11 @@ func setupReconcilers(ctx context.Context, mgr manager.Manager) {
 }
 
 func setupWebhooks(mgr manager.Manager) {
-	if err := (&bootstrapv1beta1.TalosConfigTemplate{}).SetupWebhookWithManager(mgr); err != nil {
+	if err := (&bootstrapv1beta2.TalosConfigTemplate{}).SetupWebhookWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create webhook", "webhook", "TalosConfigTemplate")
 		os.Exit(1)
 	}
-	if err := (&bootstrapv1beta1.TalosConfig{}).SetupWebhookWithManager(mgr); err != nil {
+	if err := (&bootstrapv1beta2.TalosConfig{}).SetupWebhookWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create webhook", "webhook", "TalosConfig")
 		os.Exit(1)
 	}
